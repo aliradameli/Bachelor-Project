@@ -522,6 +522,17 @@ class BreastMap(GridUnits):
         return self
 
     # ----------------------------------------------------------------------- #
+    # Accessors
+    # ----------------------------------------------------------------------- #
+    def get_sos(self):
+        """Speed-of-sound map (m/s), shape (Nx, Ny). Returns a copy."""
+        return self.sos_map.copy()
+
+    def get_rho(self):
+        """Density map (kg/m^3), shape (Nx, Ny). Returns a copy."""
+        return self.rho_map.copy()
+
+    # ----------------------------------------------------------------------- #
     # Reporting / validation
     # ----------------------------------------------------------------------- #
     def compositionReport(self):
