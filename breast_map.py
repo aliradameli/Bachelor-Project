@@ -25,6 +25,7 @@ import warnings
 
 import numpy as np
 from scipy import ndimage
+from scipy.spatial import ConvexHull
 
 from grid_utils import GridUnits
 
@@ -63,6 +64,22 @@ class BreastMap(GridUnits):
         FIBROGLANDULAR: (1540.0, 1041.0),
         IDC: (1548.0, 945.0),  # Li et al. (2022) baseline density
     }
+    # Per-compartment 1-sigma uncertainty (c [m/s], rho [kg/m^3]); rho sigma None = fixed.
+    # Bulk tissue: Li et al. (2022) as tabulated in the spec (Sec. 3.1). Skin c sigma:
+    # 42 / 41 m/s from the cadaver study quoted in the companion research (Sec. 5.3);
+    # no skin-density sigma was found in any source, so skin density stays fixed.
+    # The IDC density sigma (20) is used for both density sources (Pawlowska gives none).
+    # One value per compartment per realization (spec Sec. 3.2), drawn from a normal
+    # truncated at +/- PROPERTY_TRUNCATION_SIGMA; c and rho are drawn independently.
+    PROPERTY_STD = {
+        EPIDERMIS: (42.0, None),
+        DERMIS: (41.0, None),
+        ADIPOSE: (20.9, 53.0),
+        FIBROGLANDULAR: (15.0, 45.3),
+        IDC: (10.3, 20.0),
+    }
+    PROPERTY_TRUNCATION_SIGMA = 2.0
+
     # Sec. 3.3: the conflicting IDC density is a separate sensitivity configuration.
     IDC_DENSITY_SOURCES = {"li": 945.0, "pawlowska": 1070.0}
 
@@ -83,10 +100,57 @@ class BreastMap(GridUnits):
         "D": (0.40, 0.60),
     }
 
-    # Sec. 4.3: T1 staging limit. Size sampling is uniform over (1 mm, 20 mm]
-    # as a placeholder: the document gives staging categories, not prevalence.
+    # Sec. 4.3: T1 staging limit (max invasive dimension 20 mm).
     T1_MIN_DIAMETER_M = 1e-3
     T1_MAX_DIAMETER_M = 20e-3
+
+    # Tumor-size sampling models. The "size" is the TRUE extent of the ground-truth
+    # mask (pathology-like). B-mode ultrasound tends to UNDERestimate T1 size
+    # versus pathology (companion research, Sec. 1.4), so a clinician measuring
+    # the mask on a simulated B-mode image may read a smaller value.
+    #
+    # 'bc_cancer_2023': screening-programme data (BC Cancer Breast Screening
+    #   Program 2023 report; invasive cancers with known size), restricted to the
+    #   T1 bins (<= 20 mm) and renormalised; the >20 mm bin (n = 5983) is dropped.
+    #   Within a bin the size is drawn uniformly (an assumption: only bin counts are
+    #   published). Bin edges follow the report's integer-mm labels
+    #   (<=5, 6-10, 11-15, 16-20 mm). It is COHORT-SPECIFIC (screening); never mix
+    #   with symptomatic cohorts. It cannot be re-binned to T1a/b/c.
+    # 'uniform_t1': uniform over (1 mm, 20 mm]; neutral placeholder, no clinical claim.
+    TUMOR_SIZE_BINS_BC_CANCER_2023 = (
+        ((1e-3, 5e-3), 2362),
+        ((5e-3, 10e-3), 6732),
+        ((10e-3, 15e-3), 7685),
+        ((15e-3, 20e-3), 4225),
+    )
+    TUMOR_SIZE_MODELS = ("bc_cancer_2023", "uniform_t1")
+
+    # Tumor location modes (Sec. 4.2 of the spec + companion research Sec. 3).
+    # 'interior' (default): spec rule, tumor fully inside fibroglandular tissue with a
+    #   1-pixel margin to adipose and to the domain boundary. This is a MODELLING
+    #   SIMPLIFICATION. Littrup et al. (2021, UST) report that cancers mostly arise
+    #   at the fat-glandular interface (FGI).
+    # 'fgi_adjacent' (optional, separate labelled configuration): tumor still lies
+    #   entirely inside the fibroglandular mask, but is pushed against the
+    #   adipose/fibroglandular interface (it touches adipose). Margin to the
+    #   domain boundary is kept. Such tumors are flagged in ``tumors[i]``.
+    TUMOR_LOCATION_MODES = ("interior", "fgi_adjacent")
+
+    # Compartment that hosts the tumors. DEFAULT = 'adipose' (user requirement).
+    # NOTE: the research spec (Sec. 4.2) puts IDC inside fibroglandular tissue;
+    # 'fibroglandular' restores that rule. 'fgi_adjacent' exists only for
+    # the fibroglandular host.
+    TUMOR_HOSTS = ("adipose", "fibroglandular")
+
+    # Default weights over the contour families of the radial generator. Geometric
+    # defaults, NOT clinically calibrated: companion research finds malignant masses
+    # mostly irregular/lobulated (low solidity), with spiculation a minority feature.
+    DEFAULT_CONTOUR_KIND_WEIGHTS = {
+        "smooth": 0.10,
+        "lobulated": 0.35,
+        "irregular": 0.40,
+        "spiculated": 0.15,
+    }
     MAX_PLACEMENT_ATTEMPTS = 200
     FOURIER_ORDER = 8          # K in the radial model
     MAX_FOURIER_SUM = 0.45     # sum|a_k| cap -> radius stays >= 0.55 R0 (> 0)
@@ -121,6 +185,14 @@ class BreastMap(GridUnits):
         self.idc_density_source = "li"
         self.scatterers_enabled = True
         self.scatterer_frequency_hz = 5e6   # placeholder; documented in applySpeckle
+        self.num_tumors = None              # None -> random in [0, max_num_tumors]
+        self.tumor_host = "adipose"
+        self.min_num_tumors = 1             # default random count is drawn in [min, max]
+        self.property_uncertainty = True    # sample c, rho per compartment from the seed
+        self.tumor_size_model = "bc_cancer_2023"
+        self.tumor_location_mode = "interior"
+        self.tumor_solidity_range = None    # None -> no solidity constraint
+        self.contour_kind_weights = dict(self.DEFAULT_CONTOUR_KIND_WEIGHTS)
 
         self._reset()
 
@@ -141,6 +213,71 @@ class BreastMap(GridUnits):
         self.idc_density_source = source
         return self
 
+    def setTumorHost(self, host):
+        """Compartment in which tumors are placed: 'adipose' (default) or 'fibroglandular'."""
+        if host not in self.TUMOR_HOSTS:
+            raise ValueError(f"tumor host must be one of {self.TUMOR_HOSTS}")
+        self.tumor_host = host
+        return self
+
+    def setPropertyUncertainty(self, enabled=True):
+        """True: each compartment's c and rho are drawn once from the seed (see
+        PROPERTY_STD). False: use the tabulated means."""
+        self.property_uncertainty = bool(enabled)
+        return self
+
+    def setMinNumTumors(self, n):
+        """Lower bound of the random tumor count (default 1; 0 allows tumor-free cases)."""
+        n = int(n)
+        if n < 0:
+            raise ValueError("n must be >= 0")
+        self.min_num_tumors = n
+        return self
+
+    def setNumTumors(self, n=None):
+        """Fix the number of tumors used by build()/addTumors(); None = random 0..max."""
+        if n is not None:
+            n = int(n)
+            if n < 0 or n > self.max_num_tumors:
+                raise ValueError(f"n must be in [0, max_num_tumors={self.max_num_tumors}]")
+        self.num_tumors = n
+        return self
+
+    def setTumorSizeModel(self, model):
+        if model not in self.TUMOR_SIZE_MODELS:
+            raise ValueError(f"tumor size model must be one of {self.TUMOR_SIZE_MODELS}")
+        self.tumor_size_model = model
+        return self
+
+    def setTumorLocationMode(self, mode):
+        if mode not in self.TUMOR_LOCATION_MODES:
+            raise ValueError(f"tumor location mode must be one of {self.TUMOR_LOCATION_MODES}")
+        self.tumor_location_mode = mode
+        return self
+
+    def setTumorSolidityRange(self, solidity_range=None):
+        """Reject generated contours whose analytic solidity (area / convex-hull area)
+        is outside (lo, hi). No verified numeric malignant-solidity target exists yet
+        in the supplied research, so the default is no constraint."""
+        if solidity_range is not None:
+            lo, hi = float(solidity_range[0]), float(solidity_range[1])
+            if not (0.0 < lo <= hi <= 1.0):
+                raise ValueError("solidity range must satisfy 0 < lo <= hi <= 1")
+            solidity_range = (lo, hi)
+        self.tumor_solidity_range = solidity_range
+        return self
+
+    def setContourKindWeights(self, weights):
+        """Weights over {'smooth','lobulated','irregular','spiculated'} (missing -> 0)."""
+        kinds = self.DEFAULT_CONTOUR_KIND_WEIGHTS
+        if not set(weights) <= set(kinds):
+            raise ValueError(f"contour kinds must be among {list(kinds)}")
+        w = {k: float(weights.get(k, 0.0)) for k in kinds}
+        if min(w.values()) < 0 or sum(w.values()) <= 0:
+            raise ValueError("weights must be non-negative with a positive sum")
+        self.contour_kind_weights = w
+        return self
+
     def configureSpeckle(self, enabled=True, frequency_hz=None):
         self.scatterers_enabled = bool(enabled)
         if frequency_hz is not None:
@@ -155,10 +292,14 @@ class BreastMap(GridUnits):
     def _reset(self):
         # Independent, reproducible streams so that e.g. the tumor count never
         # changes the layer geometry or the scatterer realization.
-        s_geom, s_tumor, s_speckle = np.random.SeedSequence(self.rndseed).spawn(3)
+        s_geom, s_tumor, s_speckle, s_props = np.random.SeedSequence(self.rndseed).spawn(4)
         self._rng_geom = np.random.default_rng(s_geom)
         self._rng_tumor = np.random.default_rng(s_tumor)
         self._rng_speckle = np.random.default_rng(s_speckle)
+        rng_props = np.random.default_rng(s_props)
+        # standardised (truncated-normal) draws; actual values = mean + sigma * z
+        self._prop_z = {lab: (self._trunc_normal(rng_props), self._trunc_normal(rng_props))
+                        for lab in sorted(LABEL_NAMES)}
 
         shape = (self.Nx, self.Ny)
         self.label_map = np.zeros(shape, dtype=np.int8)
@@ -173,6 +314,8 @@ class BreastMap(GridUnits):
         self._dermis_bottom = None       # first row below the dermis, per column
         self._fg_interface = None        # first fibroglandular row, per column
         self._fg_mask = None             # background FG mask (before tumors)
+        self._adipose_mask = None        # background adipose mask (before tumors)
+        self._tumor_host_label = None
 
         self.skin_report = {}
         self.composition = None
@@ -194,11 +337,40 @@ class BreastMap(GridUnits):
     # ----------------------------------------------------------------------- #
     # Helpers
     # ----------------------------------------------------------------------- #
-    def _props(self, label):
+    @classmethod
+    def _trunc_normal(cls, rng):
+        k = cls.PROPERTY_TRUNCATION_SIGMA
+        while True:
+            z = float(rng.standard_normal())
+            if abs(z) <= k:
+                return z
+
+    def _mean_props(self, label):
         c, rho = self.PROPERTIES[label]
         if label == IDC:
             rho = self.IDC_DENSITY_SOURCES[self.idc_density_source]
         return c, rho
+
+    def _props(self, label):
+        """(c, rho) of a compartment for this realization (constant over the compartment)."""
+        c, rho = self._mean_props(label)
+        if self.property_uncertainty:
+            c_std, rho_std = self.PROPERTY_STD[label]
+            zc, zr = self._prop_z[label]
+            c = c + c_std * zc
+            if rho_std is not None:
+                rho = rho + rho_std * zr
+        return c, rho
+
+    def propertyReport(self):
+        """Mean, sigma and the value used in this realization, per compartment."""
+        out = {}
+        for lab, name in LABEL_NAMES.items():
+            c0, r0 = self._mean_props(lab)
+            c, r = self._props(lab)
+            out[name] = {"c_mean": c0, "c_std": self.PROPERTY_STD[lab][0], "c_used": c,
+                         "rho_mean": r0, "rho_std": self.PROPERTY_STD[lab][1], "rho_used": r}
+        return out
 
     def _assign(self, mask, label):
         c, rho = self._props(label)
@@ -338,81 +510,139 @@ class BreastMap(GridUnits):
         self._assign(mask, FIBROGLANDULAR)
         self._fg_interface = iface
         self._fg_mask = mask.copy()
+        self._adipose_mask = self.label_map == ADIPOSE
         self.composition = self.compositionReport()
         return self
 
     # -- tumors --------------------------------------------------------------- #
     def addTumors(self, num_tumors=None):
-        """Place 0..max_num_tumors IDC inclusions entirely inside fibroglandular tissue.
+        """Place IDC inclusions inside the host compartment.
 
-        ``num_tumors=None`` draws the requested count uniformly from
-        {0, ..., max_num_tumors}. Requested vs. placed counts are recorded in
-        ``tumor_report``.
+        Host: ``tumor_host`` ('adipose' by default, or 'fibroglandular').
+        Count: ``num_tumors`` argument, else ``self.num_tumors`` (setNumTumors), else a
+        uniform random integer in {min_num_tumors, ..., max_num_tumors} (default 1..max,
+        so every case has at least one tumor).
+        If the sampled size cannot be placed for the first tumor, progressively smaller
+        sizes (down to 1 mm) are tried so that at least one tumor is placed whenever room
+        exists; this is flagged by ``size_fallback``.
+        Location: ``tumor_location_mode`` ('interior' default; 'fgi_adjacent' only for the
+        fibroglandular host). Size: ``tumor_size_model``. Tumors never overlap and stay at
+        least 1 pixel apart. Requested vs. placed counts are in ``tumor_report``.
         """
         if self._fg_mask is None:
             raise RuntimeError("addFibroglandular() must be called before addTumors()")
 
         rng = self._rng_tumor
         if num_tumors is None:
-            requested = int(rng.integers(0, self.max_num_tumors + 1))
+            num_tumors = self.num_tumors
+        if num_tumors is None:
+            lo_n = min(self.min_num_tumors, self.max_num_tumors)
+            requested = int(rng.integers(lo_n, self.max_num_tumors + 1))
         else:
             requested = int(num_tumors)
             if requested < 0 or requested > self.max_num_tumors:
                 raise ValueError(f"num_tumors must be in [0, max_num_tumors={self.max_num_tumors}]")
 
-        # Allowed region: fibroglandular pixels with a 1-pixel margin to adipose,
-        # the posterior boundary and the lateral boundaries.
-        allowed = ndimage.binary_erosion(
-            self._fg_mask, structure=np.ones((3, 3), dtype=bool), border_value=0
-        )
-        centers = np.argwhere(allowed)
-        occupied = np.zeros((self.Nx, self.Ny), dtype=bool)
-        attempts_total = 0
+        mode = self.tumor_location_mode
+        host = self.tumor_host
+        if host == "adipose" and mode != "interior":
+            raise ValueError("tumor_location_mode 'fgi_adjacent' requires tumor_host='fibroglandular'")
+        host_label = ADIPOSE if host == "adipose" else FIBROGLANDULAR
+        host_mask = self._adipose_mask if host == "adipose" else self._fg_mask
+        other = self.label_map == (FIBROGLANDULAR if host == "adipose" else ADIPOSE)
 
-        for _ in range(requested):
-            if len(centers) == 0:
-                break
-            placed = False
-            for _attempt in range(self.MAX_PLACEMENT_ATTEMPTS):
-                attempts_total += 1
-                max_dim = rng.uniform(self.T1_MIN_DIAMETER_M, self.T1_MAX_DIAMETER_M)
-                contour = self._sample_contour(rng, max_dim)
-                cx, cy = centers[rng.integers(0, len(centers))]
-                win = self._tumor_window_mask(cx, cy, contour)
-                if win is None:
-                    continue
-                (i0, i1, j0, j1), wmask = win
-                if not allowed[i0:i1, j0:j1][wmask].all():
-                    continue
-                if occupied[i0:i1, j0:j1][wmask].any():
-                    continue
+        struct = np.ones((3, 3), dtype=bool)
+        if mode == "interior":
+            # host pixels with a 1-pixel margin to other compartments, skin and domain edge
+            allowed = ndimage.binary_erosion(host_mask, structure=struct, border_value=0)
+            centers = np.argwhere(allowed)
+        else:
+            # host pixels, only the outermost ring of the domain excluded
+            allowed = host_mask.copy()
+            allowed[0, :] = allowed[-1, :] = False
+            allowed[:, 0] = allowed[:, -1] = False
+            centers = None
+        blocked = np.zeros((self.Nx, self.Ny), dtype=bool)   # placed tumors, grown by 1 px
+        attempts = [0]
 
-                mask = np.zeros((self.Nx, self.Ny), dtype=bool)
-                mask[i0:i1, j0:j1] = wmask
-                occupied |= mask
-                self._assign(mask, IDC)
-                self.tumor_masks.append(mask)
-                ii, jj = np.nonzero(mask)
-                self.tumors.append({
-                    "index": len(self.tumors),
-                    "center_pixel": (int(cx), int(cy)),
-                    "center_m": (float(cx * self.dx), float(cy * self.dy)),
-                    "target_max_dimension_m": float(max_dim),
-                    "extent_m": (float((ii.max() - ii.min() + 1) * self.dx),
-                                 float((jj.max() - jj.min() + 1) * self.dy)),
-                    "area_m2": float(mask.sum() * self.dx * self.dy),
-                    "contour": contour,
-                })
-                placed = True
-                break
-            if not placed:
-                continue   # keep trying remaining requests; failures are reported
+        def attempt(max_dim, fallback=False):
+            """One placement try for a tumor of the given max dimension; True on success."""
+            attempts[0] += 1
+            contour = self._sample_contour(rng, max_dim)
+            if not self._solidity_ok(contour):
+                return False
+            tmpl = self._tumor_template(contour)
+            if mode == "interior":
+                cx, cy = (int(v) for v in centers[rng.integers(0, len(centers))])
+                bounds = self._fit_template(tmpl, cx, cy, allowed, blocked)
+                hit = None if bounds is None else (cx, cy, bounds)
+            else:
+                hit = self._place_fgi(tmpl, rng, allowed, blocked, other)
+            if hit is None:
+                return False
+
+            cx, cy, (i0, i1, j0, j1) = hit
+            mask = np.zeros((self.Nx, self.Ny), dtype=bool)
+            mask[i0:i1, j0:j1] = tmpl[0]
+            np.logical_or(blocked, ndimage.binary_dilation(mask, structure=struct), out=blocked)
+            self._assign(mask, IDC)
+            self._tumor_host_label = host_label
+            self.tumor_masks.append(mask)
+            ii, jj = np.nonzero(mask)
+            self.tumors.append({
+                "index": len(self.tumors),
+                "center_pixel": (cx, cy),
+                "center_m": (float(cx * self.dx), float(cy * self.dy)),
+                "target_max_dimension_m": float(max_dim),
+                "extent_m": (float((ii.max() - ii.min() + 1) * self.dx),
+                             float((jj.max() - jj.min() + 1) * self.dy)),
+                "area_m2": float(mask.sum() * self.dx * self.dy),
+                "host": host,
+                "location_mode": mode,
+                # touches the OTHER breast compartment (adipose/fibroglandular interface)
+                "touches_fgi": bool((ndimage.binary_dilation(mask, structure=struct) & other).any()),
+                # distance from the skin surface (row 0) to the nearest tumor pixel row
+                "tumor_to_skin_distance_m": float(jj.min() * self.dy),
+                # distance from the dermis/adipose boundary to the nearest tumor pixel
+                "tumor_to_dermis_distance_m": float((jj - self._dermis_bottom[ii]).min() * self.dy),
+                "size_model": self.tumor_size_model,
+                "size_fallback": bool(fallback),
+                "size_convention": "true mask extent (pathology-like), not B-mode size",
+                "solidity": contour["solidity"],
+                "circularity": contour["circularity"],
+                "contour": contour,
+            })
+            return True
+
+        can_place = bool(allowed.any())
+        for _ in range(requested if can_place else 0):
+            for _try in range(self.MAX_PLACEMENT_ATTEMPTS):
+                if attempt(self._sample_tumor_size(rng)):
+                    break
+
+        # Guarantee: if at least one tumor was requested but none fit, retry smaller sizes.
+        size_fallback = False
+        if requested >= 1 and can_place and not self.tumors:
+            size = 0.5 * self.T1_MAX_DIAMETER_M
+            while not self.tumors and size >= 0.5 * self.T1_MIN_DIAMETER_M:
+                size = max(size, self.T1_MIN_DIAMETER_M)
+                for _try in range(100):
+                    if attempt(size, fallback=True):
+                        size_fallback = True
+                        break
+                if size <= self.T1_MIN_DIAMETER_M:
+                    break
+                size *= 0.5
 
         self.tumor_report = {
             "requested": requested,
             "placed": len(self.tumors),
             "fully_successful": len(self.tumors) == requested,
-            "placement_attempts": attempts_total,
+            "placement_attempts": attempts[0],
+            "size_fallback": size_fallback,
+            "host": host,
+            "location_mode": mode,
+            "size_model": self.tumor_size_model,
         }
         if len(self.tumors) < requested:
             warnings.warn(
@@ -422,15 +652,36 @@ class BreastMap(GridUnits):
             )
         return self
 
+    def _sample_tumor_size(self, rng):
+        """Maximum tumor dimension in metres (T1: <= 20 mm)."""
+        if self.tumor_size_model == "uniform_t1":
+            return float(rng.uniform(self.T1_MIN_DIAMETER_M, self.T1_MAX_DIAMETER_M))
+        bins = self.TUMOR_SIZE_BINS_BC_CANCER_2023
+        w = np.array([n for _, n in bins], dtype=float)
+        k = int(rng.choice(len(bins), p=w / w.sum()))
+        lo, hi = bins[k][0]
+        return float(rng.uniform(lo, hi))
+
+    def _solidity_ok(self, contour):
+        if self.tumor_solidity_range is None:
+            return True
+        lo, hi = self.tumor_solidity_range
+        return lo <= contour["solidity"] <= hi
+
     def _sample_contour(self, rng, max_dim_m):
         """Random polar/Fourier radial contour, rescaled so its extent <= max_dim_m.
 
         r(theta) = R0 [ 1 + sum_k a_k cos(k theta + phi_k) + sum_j hr_j exp(-d_j^2 / 2 w_j^2) ]
         with spicule heights hr_j relative to R0. sum|a_k| is capped so the base
         radius stays positive; the contour is star-shaped, hence never self-intersects.
+        Also records analytic solidity (area / convex-hull area) and circularity
+        (4 pi A / P^2) of the continuous contour; these are descriptors / optional
+        rejection criteria, not clinically calibrated targets.
         """
         K = self.FOURIER_ORDER
-        kind = str(rng.choice(["smooth", "lobulated", "irregular", "spiculated"]))
+        kinds = list(self.contour_kind_weights)
+        p = np.array([self.contour_kind_weights[k] for k in kinds], dtype=float)
+        kind = kinds[int(rng.choice(len(kinds), p=p / p.sum()))]
         a = np.zeros(K - 1)              # a[k-2] for k = 2..K
         spicules = []
         if kind == "smooth":
@@ -452,9 +703,19 @@ class BreastMap(GridUnits):
 
         contour = {"kind": kind, "a": a, "phi": phi, "spicules": spicules, "K": K}
         dense = np.linspace(-np.pi, np.pi, 1440, endpoint=False)
-        r_max = self._radial(dense, contour).max()
+        r_rel = self._radial(dense, contour)
+        r_max = r_rel.max()
         contour["R0_m"] = float(0.5 * max_dim_m / r_max)
         contour["r_max_rel"] = float(r_max)
+
+        r = contour["R0_m"] * r_rel
+        pts = np.column_stack((r * np.cos(dense), r * np.sin(dense)))
+        nxt = np.roll(pts, -1, axis=0)
+        area = 0.5 * abs(np.sum(pts[:, 0] * nxt[:, 1] - nxt[:, 0] * pts[:, 1]))
+        perim = np.sum(np.hypot(*(nxt - pts).T))
+        hull_area = ConvexHull(pts).volume          # 2D "volume" = area
+        contour["solidity"] = float(area / hull_area)
+        contour["circularity"] = float(4 * np.pi * area / perim ** 2)
         return contour
 
     @staticmethod
@@ -467,22 +728,49 @@ class BreastMap(GridUnits):
             r += h * np.exp(-d ** 2 / (2 * w ** 2))
         return r
 
-    def _tumor_window_mask(self, cx, cy, contour):
-        """Rasterise the contour in a bounding window; None if the window leaves the domain."""
+    def _tumor_template(self, contour):
+        """Rasterise the contour once, centred on a pixel (translation invariant)."""
         r_phys = contour["R0_m"] * contour["r_max_rel"]
         hw_i = int(np.ceil(r_phys / self.dx)) + 1
         hw_j = int(np.ceil(r_phys / self.dy)) + 1
+        ii, jj = np.meshgrid(np.arange(-hw_i, hw_i + 1), np.arange(-hw_j, hw_j + 1), indexing="ij")
+        X = ii * self.dx
+        Y = jj * self.dy
+        theta = np.arctan2(Y, X)
+        wmask = np.hypot(X, Y) <= contour["R0_m"] * self._radial(theta, contour)
+        return wmask, hw_i, hw_j
+
+    def _fit_template(self, tmpl, cx, cy, allowed, occupied):
+        """Window bounds if the template centred at (cx, cy) fits, else None."""
+        wmask, hw_i, hw_j = tmpl
         i0, i1 = cx - hw_i, cx + hw_i + 1
         j0, j1 = cy - hw_j, cy + hw_j + 1
         if i0 < 0 or j0 < 0 or i1 > self.Nx or j1 > self.Ny:
             return None
-        ii, jj = np.meshgrid(np.arange(i0, i1), np.arange(j0, j1), indexing="ij")
-        X = (ii - cx) * self.dx
-        Y = (jj - cy) * self.dy
-        rho = np.hypot(X, Y)
-        theta = np.arctan2(Y, X)
-        wmask = rho <= contour["R0_m"] * self._radial(theta, contour)
-        return (i0, i1, j0, j1), wmask
+        if not allowed[i0:i1, j0:j1][wmask].all():
+            return None
+        if occupied[i0:i1, j0:j1][wmask].any():
+            return None
+        return i0, i1, j0, j1
+
+    def _place_fgi(self, tmpl, rng, allowed, occupied, adipose):
+        """Pick a column, slide the tumor down from the interface until it first fits
+        inside the fibroglandular mask, and require that it then touches adipose."""
+        wmask, hw_i, hw_j = tmpl
+        cols = np.nonzero(allowed.any(axis=1))[0]
+        cx = int(cols[rng.integers(0, len(cols))])
+        start = int(self._fg_interface[cx])
+        stop = min(start + 2 * hw_j + 3, self.Ny - 2)
+        for cy in range(start, stop + 1):
+            bounds = self._fit_template(tmpl, cx, cy, allowed, occupied)
+            if bounds is None:
+                continue
+            i0, i1, j0, j1 = bounds
+            mask = np.zeros((self.Nx, self.Ny), dtype=bool)
+            mask[i0:i1, j0:j1] = wmask
+            touches = (ndimage.binary_dilation(mask, structure=np.ones((3, 3), bool)) & adipose).any()
+            return (cx, cy, bounds) if touches else None
+        return None
 
     # -- scatterers ----------------------------------------------------------- #
     def applySpeckle(self):
@@ -537,8 +825,9 @@ class BreastMap(GridUnits):
     # ----------------------------------------------------------------------- #
     def compositionReport(self):
         """Requested vs achieved BI-RADS area fractions (skin excluded; IDC counted as FG)."""
-        n_adip = int((self.label_map == ADIPOSE).sum())
-        n_fg = int(((self.label_map == FIBROGLANDULAR) | (self.label_map == IDC)).sum())
+        n_idc = int((self.label_map == IDC).sum())
+        n_adip = int((self.label_map == ADIPOSE).sum()) + (n_idc if self._tumor_host_label == ADIPOSE else 0)
+        n_fg = int((self.label_map == FIBROGLANDULAR).sum()) + (n_idc if self._tumor_host_label != ADIPOSE else 0)
         total = max(n_adip + n_fg, 1)
         t_adip, t_fg = self.BIRADS_TARGETS[self.birads]
         a_adip, a_fg = n_adip / total, n_fg / total
@@ -549,7 +838,7 @@ class BreastMap(GridUnits):
             "achieved_adipose": a_adip,
             "achieved_fibroglandular": a_fg,
             "abs_error_adipose": abs(a_adip - t_adip),
-            "convention": "skin excluded; IDC pixels counted as host fibroglandular tissue",
+            "convention": "skin excluded; IDC pixels counted as their host compartment",
         }
 
     def validate(self):
@@ -568,7 +857,9 @@ class BreastMap(GridUnits):
         if (self.label_map == 0).any():
             errs.append("unassigned (label 0) pixels exist in the breast domain")
 
-        host = np.where(self.label_map == IDC, FIBROGLANDULAR, self.label_map)
+        host = self.label_map.astype(int)
+        for t, m in zip(self.tumors, self.tumor_masks):
+            host[m] = ADIPOSE if t["host"] == "adipose" else FIBROGLANDULAR
         if (np.diff(host.astype(int), axis=1) < 0).any():
             errs.append("layer order Epidermis -> Dermis -> Adipose -> Fibroglandular violated")
         for lab in (EPIDERMIS, DERMIS, ADIPOSE, FIBROGLANDULAR):
@@ -583,16 +874,32 @@ class BreastMap(GridUnits):
 
         if self.tumor_masks:
             union = np.zeros(shape, dtype=bool)
+            struct = np.ones((3, 3), dtype=bool)
             for m in self.tumor_masks:
                 if (m & union).any():
                     errs.append("tumor masks overlap")
                 union |= m
-            if self._fg_mask is None or not (union <= self._fg_mask).all():
-                errs.append("a tumor is not fully inside the fibroglandular mask")
-            else:
-                inner = ndimage.binary_erosion(self._fg_mask, structure=np.ones((3, 3), bool), border_value=0)
-                if not (union <= inner).all():
-                    errs.append("a tumor touches the adipose interface or a domain boundary")
+            for i, m in enumerate(self.tumor_masks):
+                grown = ndimage.binary_dilation(m, structure=struct)
+                if any((grown & n).any() for j, n in enumerate(self.tumor_masks) if j > i):
+                    errs.append("tumors touch (less than a 1-pixel gap)")
+            for t, m in zip(self.tumors, self.tumor_masks):
+                host_mask = self._adipose_mask if t["host"] == "adipose" else self._fg_mask
+                if host_mask is None or not (m <= host_mask).all():
+                    errs.append(f"a tumor is not fully inside the {t['host']} mask")
+                    continue
+                inner = ndimage.binary_erosion(host_mask, structure=struct, border_value=0)
+                ring_ok = host_mask.copy()
+                ring_ok[0, :] = ring_ok[-1, :] = False
+                ring_ok[:, 0] = ring_ok[:, -1] = False
+                if t["location_mode"] == "interior":
+                    if not (m <= inner).all():
+                        errs.append("an interior tumor touches another compartment, the skin or a domain boundary")
+                else:  # flagged, labelled exception to the interface margin
+                    if not (m <= ring_ok).all():
+                        errs.append("an FGI-adjacent tumor touches a domain boundary")
+                    if not t["touches_fgi"]:
+                        errs.append("an FGI-adjacent tumor does not touch the interface")
             if not np.array_equal(union, self.label_map == IDC):
                 errs.append("IDC label map and tumor masks disagree")
         elif (self.label_map == IDC).any():

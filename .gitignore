@@ -1,3 +1,5 @@
 ac/
 den_data/
 sos_data/
+__pycache__/
+.vscode/
