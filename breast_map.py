@@ -25,7 +25,7 @@ import warnings
 
 import numpy as np
 from scipy import ndimage
-from scipy.spatial import ConvexHull
+from scipy.spatial import ConvexHull, cKDTree
 
 from grid_utils import GridUnits
 
@@ -45,6 +45,31 @@ LABEL_NAMES = {
     FIBROGLANDULAR: "fibroglandular",
     IDC: "idc",
 }
+
+
+def add_gaussian_noise(signal, noise_fraction=None, snr_db=None, seed=None):
+    """Standalone additive white Gaussian noise for a SIMULATED signal / image.
+
+    Per spec Sec. 7.3 noise is never part of phantom construction: this function
+    works on an array you pass in and never touches any BreastMap map.
+
+    Exactly one of ``noise_fraction`` / ``snr_db`` must be given:
+      * ``noise_fraction``: sigma = noise_fraction * mean(|signal|)  ("noise level as a
+        fraction of the average signal value", as used by Zhang, Vishnevskiy & Goksel,
+        arXiv:2006.10166, who sample 2-20 %);
+      * ``snr_db``: sigma = sqrt(mean(signal^2) / 10^(snr_db/10)).
+    Returns a noisy copy (float64).
+    """
+    if (noise_fraction is None) == (snr_db is None):
+        raise ValueError("give exactly one of noise_fraction or snr_db")
+    sig = np.asarray(signal, dtype=np.float64)
+    if noise_fraction is not None:
+        if noise_fraction < 0:
+            raise ValueError("noise_fraction must be >= 0")
+        sigma = float(noise_fraction) * float(np.mean(np.abs(sig)))
+    else:
+        sigma = float(np.sqrt(np.mean(sig ** 2) / 10.0 ** (snr_db / 10.0)))
+    return sig + np.random.default_rng(seed).normal(0.0, sigma, sig.shape)
 
 
 class BreastMap(GridUnits):
@@ -142,6 +167,47 @@ class BreastMap(GridUnits):
     # the fibroglandular host.
     TUMOR_HOSTS = ("adipose", "fibroglandular")
 
+    # ------------------------------------------------------------------ #
+    # Tumor micro-structure: speckle (scatterers) and noise. All of this lives in
+    # the SCATTERER representation only; sos/rho/label maps stay homogeneous.
+    # Evidence (companion literature search, Dec 2026; none of the studies is
+    # stratified by T1/early stage, so the numbers are for breast cancer in general):
+    #  * Kwon et al., Diagnostics 2024;14(4):419 (AI-QUS pilot, 23 malignant, median size
+    #    20.5 mm): effective scatterer concentration ESC, in scatterers / wavelength^2,
+    #    malignant median 2.6 (IQR 1.987-3.733) vs benign 2.396 (p = 0.16, n.s.). The same
+    #    unit as the spec's n_s = 2/lambda^2 background rule. ESC is drawn per tumor,
+    #    uniformly between the two quartiles (assumption: only quartiles are published).
+    #  * Liao, Tsui & Yeh, J Med Biol Eng 2010;30(5):307-312: malignant tumors have LOWER
+    #    Nakagami parameters than benign ones (more heterogeneous scattering).
+    #    Shankar et al., IEEE TUFFC 2001;48(2):569-580: Nakagami m ~ effective number of
+    #    scatterers. Tuthill, Sperry & Parker, Ultrason Imaging 1988;10:81-89: Rayleigh
+    #    statistics need >= 5 random scatterers per pulse width (envelope SNR 1.91); fewer
+    #    or clustered scatterers give pre-Rayleigh / non-Rayleigh statistics.
+    #    Piotrzkowska-Wroblewska et al., arXiv:1901.03818: effective number of scatterers
+    #    ENS = N (1 - theta), theta = clustering level.
+    #  * Zhang, Vishnevskiy & Goksel, arXiv:2006.10166: scatterer amplitudes drawn from a
+    #    Gaussian; additive Gaussian noise at 2-20 % of the mean signal; >= 100 scatterers
+    #    per mm^2 suggested for fully developed speckle.
+    #  * Nam, Zagzebski & Hall, Ultrason Imaging 2013;35(2):146-161: in-vivo IDC average
+    #    backscatter coefficient ~0.005 1/(cm sr) (5-8 MHz, 6 IDCs, masses 0.5-1.8 cm),
+    #    "very low" for most carcinomas. Osapoetra et al. (PMC7358267): malignant tumor-core
+    #    MBF 2.4 +/- 0.5 dB vs benign 4.4 +/- 0.6 dB. NOT host-relative, so the default
+    #    tumor backscatter gain is 0 dB (user-adjustable).
+    #  * Scatterer SIZE is deliberately not modelled: reported effective scatterer
+    #    diameters disagree in direction (Sadeghi-Naini, Sci Rep 2017;7:13638: 111.1 um
+    #    malignant vs 102.6 um benign; Kwon 2024: 83.8 vs 91.5 um), and the spec uses
+    #    sub-wavelength point scatterers.
+    # "Porosity" (void fraction of the tumor interior) has NO published value for T1 IDC.
+    # It is modelled as a Boolean model of sub-resolution voids that remove scatterers
+    # (clustering -> lower effective m); its range and void radius below are explicit,
+    # UNSOURCED modelling assumptions. The effective concentration (ESC) is conserved:
+    # scatterers are generated at ESC / (1 - porosity) and the ones inside voids dropped.
+    TUMOR_ESC_RANGE = (1.987, 3.733)        # scatterers / lambda^2 (Kwon 2024 malignant IQR)
+    TUMOR_POROSITY_RANGE = (0.0, 0.3)       # ASSUMPTION (unsourced)
+    TUMOR_VOID_RADIUS_WAVELENGTHS = 1.0     # ASSUMPTION (unsourced)
+    TUMOR_BACKSCATTER_GAIN_DB = 0.0         # no host-relative value found
+    NOISE_FRACTION_RANGE = (0.02, 0.20)     # Zhang et al., arXiv:2006.10166
+
     # Default weights over the contour families of the radial generator. Geometric
     # defaults, NOT clinically calibrated: companion research finds malignant masses
     # mostly irregular/lobulated (low solidity), with spiculation a minority feature.
@@ -188,6 +254,10 @@ class BreastMap(GridUnits):
         self.num_tumors = None              # None -> random in [0, max_num_tumors]
         self.tumor_host = "adipose"
         self.min_num_tumors = 1             # default random count is drawn in [min, max]
+        self.tumor_esc_range = tuple(self.TUMOR_ESC_RANGE)
+        self.tumor_porosity_range = tuple(self.TUMOR_POROSITY_RANGE)
+        self.tumor_void_radius_wavelengths = self.TUMOR_VOID_RADIUS_WAVELENGTHS
+        self.tumor_backscatter_gain_db = self.TUMOR_BACKSCATTER_GAIN_DB
         self.property_uncertainty = True    # sample c, rho per compartment from the seed
         self.tumor_size_model = "bc_cancer_2023"
         self.tumor_location_mode = "interior"
@@ -278,6 +348,34 @@ class BreastMap(GridUnits):
         self.contour_kind_weights = w
         return self
 
+    def configureTumorSpeckle(self, esc_range=None, porosity=None,
+                              backscatter_gain_db=None, void_radius_wavelengths=None):
+        """Tune the tumor scatterer model (see the constants block for the evidence).
+
+        esc_range: (lo, hi) effective scatterer concentration in scatterers/lambda^2.
+        porosity: scalar or (lo, hi) void fraction in [0, 0.95); drawn per tumor.
+        backscatter_gain_db: scatterer amplitude gain of the tumor vs. background.
+        void_radius_wavelengths: radius of the sub-resolution voids, in wavelengths.
+        """
+        if esc_range is not None:
+            lo, hi = float(esc_range[0]), float(esc_range[1])
+            if not (0 < lo <= hi):
+                raise ValueError("esc_range must satisfy 0 < lo <= hi")
+            self.tumor_esc_range = (lo, hi)
+        if porosity is not None:
+            lo, hi = (porosity, porosity) if np.isscalar(porosity) else (porosity[0], porosity[1])
+            lo, hi = float(lo), float(hi)
+            if not (0.0 <= lo <= hi < 0.95):
+                raise ValueError("porosity must satisfy 0 <= lo <= hi < 0.95")
+            self.tumor_porosity_range = (lo, hi)
+        if backscatter_gain_db is not None:
+            self.tumor_backscatter_gain_db = float(backscatter_gain_db)
+        if void_radius_wavelengths is not None:
+            if void_radius_wavelengths <= 0:
+                raise ValueError("void_radius_wavelengths must be positive")
+            self.tumor_void_radius_wavelengths = float(void_radius_wavelengths)
+        return self
+
     def configureSpeckle(self, enabled=True, frequency_hz=None):
         self.scatterers_enabled = bool(enabled)
         if frequency_hz is not None:
@@ -292,11 +390,16 @@ class BreastMap(GridUnits):
     def _reset(self):
         # Independent, reproducible streams so that e.g. the tumor count never
         # changes the layer geometry or the scatterer realization.
-        s_geom, s_tumor, s_speckle, s_props = np.random.SeedSequence(self.rndseed).spawn(4)
+        s_geom, s_tumor, s_speckle, s_props, s_noise = np.random.SeedSequence(self.rndseed).spawn(5)
         self._rng_geom = np.random.default_rng(s_geom)
         self._rng_tumor = np.random.default_rng(s_tumor)
         self._rng_speckle = np.random.default_rng(s_speckle)
         rng_props = np.random.default_rng(s_props)
+        # Noise PARAMETERS for this case (the noise itself is added by add_gaussian_noise,
+        # never to the phantom): level drawn from the 2-20 % range of Zhang et al.
+        rng_noise = np.random.default_rng(s_noise)
+        self.noise_fraction = float(rng_noise.uniform(*self.NOISE_FRACTION_RANGE))
+        self.noise_seed = int(rng_noise.integers(0, 2 ** 32 - 1))
         # standardised (truncated-normal) draws; actual values = mean + sigma * z
         self._prop_z = {lab: (self._trunc_normal(rng_props), self._trunc_normal(rng_props))
                         for lab in sorted(LABEL_NAMES)}
@@ -314,7 +417,8 @@ class BreastMap(GridUnits):
         self._dermis_bottom = None       # first row below the dermis, per column
         self._fg_interface = None        # first fibroglandular row, per column
         self._fg_mask = None             # background FG mask (before tumors)
-        self._adipose_mask = None        # background adipose mask (before tumors)
+        self._adipose_mask = None        # adipose region ABOVE the FG boundary (geometric)
+        self._fg_painted = False         # True once addFibroglandular() has labelled FG
         self._tumor_host_label = None
 
         self.skin_report = {}
@@ -323,6 +427,7 @@ class BreastMap(GridUnits):
         self.tumor_masks = []
         self.tumor_report = {"requested": 0, "placed": 0, "fully_successful": True}
         self.scatterers = None
+        self.speckle_report = None
         return self
 
     def _smooth_profile(self, rng, n_modes=3):
@@ -462,16 +567,21 @@ class BreastMap(GridUnits):
         self._assign(mask, ADIPOSE)
         return self
 
-    def addFibroglandular(self):
-        """Replace the lower part of the adipose region with fibroglandular tissue.
+    def _compute_fg_interface(self):
+        """Adipose/fibroglandular boundary from the BI-RADS area target (no painting).
 
-        The adipose/fibroglandular interface is ``y0 + shape(x)`` (low-frequency
-        shape, explicit amplitude); ``y0`` is found by bisection so that the
-        fibroglandular share of (adipose + fibroglandular) area matches the
-        BI-RADS target. Each compartment keeps >= 1 row in every column.
+        The boundary is ``y0 + shape(x)`` (low-frequency shape, explicit amplitude);
+        ``y0`` is found by bisection so that the fibroglandular share of
+        (adipose + fibroglandular) area matches the target. Each compartment keeps
+        >= 1 row in every column. Sets ``_fg_interface`` (first FG row per column),
+        ``_fg_mask`` (region at/below the boundary) and ``_adipose_mask`` (adipose region
+        above the boundary). Called by addFibroglandular() and, if FG is not painted, by
+        addTumors(), so tumors can still be kept above the boundary.
         """
-        if self._dermis_bottom is None or not (self.label_map == ADIPOSE).any():
-            raise RuntimeError("addSubstance() must be called before addFibroglandular()")
+        if self._fg_interface is not None:
+            return
+        if self._dermis_bottom is None:
+            raise RuntimeError("addDermis() must be called first")
 
         target_fg = self.BIRADS_TARGETS[self.birads][1]
         bottom = self._dermis_bottom
@@ -506,11 +616,23 @@ class BreastMap(GridUnits):
                 y_hi = mid
 
         iface = interface(best_y0)
-        mask = self._rows() >= iface[:, None]
-        self._assign(mask, FIBROGLANDULAR)
+        rows = self._rows()
         self._fg_interface = iface
-        self._fg_mask = mask.copy()
-        self._adipose_mask = self.label_map == ADIPOSE
+        self._fg_mask = rows >= iface[:, None]
+        self._adipose_mask = (rows >= bottom[:, None]) & (rows < iface[:, None])
+
+    def addFibroglandular(self):
+        """Label the region below the adipose/fibroglandular boundary as fibroglandular.
+
+        OPTIONAL: if this step is left out of the pipeline, adipose (addSubstance) fills
+        everything below the dermis down to the end of the image, and addTumors() still
+        uses the same BI-RADS boundary as the depth limit for the tumors.
+        """
+        if self._dermis_bottom is None or not (self.label_map == ADIPOSE).any():
+            raise RuntimeError("addSubstance() must be called before addFibroglandular()")
+        self._compute_fg_interface()
+        self._assign(self._fg_mask, FIBROGLANDULAR)
+        self._fg_painted = True
         self.composition = self.compositionReport()
         return self
 
@@ -529,8 +651,9 @@ class BreastMap(GridUnits):
         fibroglandular host). Size: ``tumor_size_model``. Tumors never overlap and stay at
         least 1 pixel apart. Requested vs. placed counts are in ``tumor_report``.
         """
-        if self._fg_mask is None:
-            raise RuntimeError("addFibroglandular() must be called before addTumors()")
+        if self._dermis_bottom is None or not (self.label_map == ADIPOSE).any():
+            raise RuntimeError("addSubstance() must be called before addTumors()")
+        self._compute_fg_interface()    # tumor depth limit; no FG labels are painted here
 
         rng = self._rng_tumor
         if num_tumors is None:
@@ -547,9 +670,12 @@ class BreastMap(GridUnits):
         host = self.tumor_host
         if host == "adipose" and mode != "interior":
             raise ValueError("tumor_location_mode 'fgi_adjacent' requires tumor_host='fibroglandular'")
+        if host == "fibroglandular" and not self._fg_painted:
+            raise ValueError("tumor_host='fibroglandular' requires addFibroglandular() in the pipeline")
         host_label = ADIPOSE if host == "adipose" else FIBROGLANDULAR
+        # adipose host: only the adipose ABOVE the fat/gland boundary (never deeper than it)
         host_mask = self._adipose_mask if host == "adipose" else self._fg_mask
-        other = self.label_map == (FIBROGLANDULAR if host == "adipose" else ADIPOSE)
+        other = self._fg_mask if host == "adipose" else (self.label_map == ADIPOSE)
 
         struct = np.ones((3, 3), dtype=bool)
         if mode == "interior":
@@ -773,41 +899,116 @@ class BreastMap(GridUnits):
         return None
 
     # -- scatterers ----------------------------------------------------------- #
-    def applySpeckle(self):
-        """Generate micro-scale point scatterers for pulse-echo speckle (optional).
-
-        Density rule (Sec. 6.1): n_s = 2 / lambda^2 per unit area, with
-        lambda = c_local / f, where c_local is the (read-only) sound speed of the
-        pixel's tissue and f = ``scatterer_frequency_hz`` (default 5 MHz, a
-        placeholder: set it with ``configureSpeckle``). The number of scatterers
-        per pixel is Poisson(n_s * dx * dy); each is placed uniformly within its
-        pixel and given a unit-variance Gaussian amplitude.
-
-        Results go ONLY to ``self.scatterers``; sos_map, rho_map and label_map
-        are never modified.
-        """
-        if not self.scatterers_enabled:
-            self.scatterers = None
-            return self
-
-        f = self.scatterer_frequency_hz
-        lam = self.sos_map / f
-        expected = 2.0 / lam ** 2 * self.dx * self.dy
-        counts = self._rng_speckle.poisson(expected)
+    def _pixel_scatterers(self, counts, rng):
+        """Scatterer positions (m) from per-pixel counts; uniform within each pixel."""
         flat_idx = np.repeat(np.arange(self.Nx * self.Ny), counts.ravel())
         ix, iy = np.unravel_index(flat_idx, (self.Nx, self.Ny))
         n = flat_idx.size
+        x = (ix + rng.uniform(-0.5, 0.5, n)) * self.dx
+        y = (iy + rng.uniform(-0.5, 0.5, n)) * self.dy
+        return ix, iy, x, y
+
+    def applySpeckle(self):
+        """Generate micro-scale point scatterers for pulse-echo speckle (optional).
+
+        Background (Sec. 6.1): n_s = 2 / lambda^2 per unit area, lambda = c_local / f,
+        f = ``scatterer_frequency_hz`` (default 5 MHz, a placeholder: use
+        ``configureSpeckle``). Poisson count per pixel, uniform position inside the
+        pixel, unit-variance Gaussian amplitude.
+
+        Tumor interior (see the evidence block of the class constants): for each tumor
+          * effective concentration ESC ~ U(tumor_esc_range) scatterers / lambda^2;
+          * porosity phi ~ U(tumor_porosity_range): scatterers are generated at
+            ESC / (1 - phi) / lambda^2 and those falling inside random sub-resolution
+            voids (Boolean model of discs, radius ``tumor_void_radius_wavelengths`` * lambda,
+            covering a fraction phi of the area) are removed, so the expected effective
+            concentration stays ESC but the scatterers are clustered (lower Nakagami m);
+          * amplitudes ~ N(0, 1) scaled by ``tumor_backscatter_gain_db``.
+
+        Results go ONLY to ``self.scatterers`` / ``self.speckle_report``; sos_map, rho_map
+        and label_map are never modified. Noise is not added here: use
+        ``add_gaussian_noise`` (or ``noisy``) on the simulated signal.
+        """
+        if not self.scatterers_enabled:
+            self.scatterers = None
+            self.speckle_report = None
+            return self
+
         rng = self._rng_speckle
+        f = self.scatterer_frequency_hz
+        pix_area = self.dx * self.dy
+        is_tumor = self.label_map == IDC
+
+        # --- background (everything that is not tumor) ---
+        lam = self.sos_map / f
+        expected = np.where(is_tumor, 0.0, 2.0 / lam ** 2 * pix_area)
+        ix, iy, x, y = self._pixel_scatterers(rng.poisson(expected), rng)
+        parts = [(ix, iy, x, y, rng.standard_normal(x.size), np.full(x.size, -1, dtype=np.int32))]
+
+        # --- tumors ---
+        gain = 10.0 ** (self.tumor_backscatter_gain_db / 20.0)
+        tumor_reports = []
+        for k, m in enumerate(self.tumor_masks):
+            lam_t = float(self.sos_map[m][0]) / f
+            esc = float(rng.uniform(*self.tumor_esc_range))
+            phi = float(rng.uniform(*self.tumor_porosity_range))
+            r_void = self.tumor_void_radius_wavelengths * lam_t
+            density = esc / (1.0 - phi) / lam_t ** 2
+            ix, iy, x, y = self._pixel_scatterers(rng.poisson(np.where(m, density * pix_area, 0.0)), rng)
+            generated = x.size
+
+            n_voids = 0
+            if phi > 0 and generated > 0:
+                ii, jj = np.nonzero(m)
+                x0, x1 = ii.min() * self.dx - r_void, ii.max() * self.dx + r_void
+                y0, y1 = jj.min() * self.dy - r_void, jj.max() * self.dy + r_void
+                disc_rate = -np.log(1.0 - phi) / (np.pi * r_void ** 2)   # Boolean model
+                n_voids = int(rng.poisson(disc_rate * (x1 - x0) * (y1 - y0)))
+                if n_voids > 0:
+                    centres = np.column_stack((rng.uniform(x0, x1, n_voids), rng.uniform(y0, y1, n_voids)))
+                    dist, _ = cKDTree(centres).query(np.column_stack((x, y)))
+                    keep = dist > r_void
+                    ix, iy, x, y = ix[keep], iy[keep], x[keep], y[keep]
+            amp = gain * rng.standard_normal(x.size)
+            parts.append((ix, iy, x, y, amp, np.full(x.size, k, dtype=np.int32)))
+            tumor_reports.append({
+                "tumor_index": k,
+                "esc_per_lambda2": esc,
+                "porosity": phi,
+                "void_radius_m": r_void,
+                "n_voids": n_voids,
+                "scatterers_generated": generated,
+                "scatterers_kept": int(x.size),
+                "area_m2": float(m.sum() * pix_area),
+                "scatterers_per_lambda2_realised": float(x.size / (m.sum() * pix_area) * lam_t ** 2),
+            })
+
+        ix = np.concatenate([q[0] for q in parts])
+        iy = np.concatenate([q[1] for q in parts])
         self.scatterers = {
-            "x_m": (ix + rng.uniform(-0.5, 0.5, n)) * self.dx,
-            "y_m": (iy + rng.uniform(-0.5, 0.5, n)) * self.dy,
-            "amplitude": rng.standard_normal(n),
+            "x_m": np.concatenate([q[2] for q in parts]),
+            "y_m": np.concatenate([q[3] for q in parts]),
+            "amplitude": np.concatenate([q[4] for q in parts]),
+            "tumor_index": np.concatenate([q[5] for q in parts]),   # -1 = background
             "host_label": self.label_map[ix, iy].copy(),
             "frequency_hz": f,
-            "density_rule": "n_s = 2/lambda^2 per m^2, lambda = c_local/f",
-            "count": int(n),
+            "density_rule": "background n_s = 2/lambda^2 per m^2, lambda = c_local/f; "
+                            "tumors: ESC/(1-porosity)/lambda^2 minus scatterers inside voids",
+        }
+        self.scatterers["count"] = int(self.scatterers["x_m"].size)
+        self.speckle_report = {
+            "frequency_hz": f,
+            "tumor_backscatter_gain_db": self.tumor_backscatter_gain_db,
+            "tumors": tumor_reports,
+            "noise_fraction": self.noise_fraction,
+            "noise_seed": self.noise_seed,
         }
         return self
+
+    def noisy(self, signal):
+        """Convenience: ``add_gaussian_noise`` with this case's noise_fraction / noise_seed.
+        Returns a noisy copy of ``signal``; the phantom itself is untouched."""
+        return add_gaussian_noise(signal, noise_fraction=self.noise_fraction, seed=self.noise_seed)
 
     # ----------------------------------------------------------------------- #
     # Accessors
@@ -825,9 +1026,13 @@ class BreastMap(GridUnits):
     # ----------------------------------------------------------------------- #
     def compositionReport(self):
         """Requested vs achieved BI-RADS area fractions (skin excluded; IDC counted as FG)."""
-        n_idc = int((self.label_map == IDC).sum())
-        n_adip = int((self.label_map == ADIPOSE).sum()) + (n_idc if self._tumor_host_label == ADIPOSE else 0)
-        n_fg = int((self.label_map == FIBROGLANDULAR).sum()) + (n_idc if self._tumor_host_label != ADIPOSE else 0)
+        if self._fg_interface is not None:
+            # boundary-based partition (tumor pixels count as their host compartment)
+            n_adip = int(self._adipose_mask.sum())
+            n_fg = int(self._fg_mask.sum())
+        else:
+            n_adip = int((self.label_map == ADIPOSE).sum())
+            n_fg = int(((self.label_map == FIBROGLANDULAR) | (self.label_map == IDC)).sum())
         total = max(n_adip + n_fg, 1)
         t_adip, t_fg = self.BIRADS_TARGETS[self.birads]
         a_adip, a_fg = n_adip / total, n_fg / total
@@ -838,7 +1043,8 @@ class BreastMap(GridUnits):
             "achieved_adipose": a_adip,
             "achieved_fibroglandular": a_fg,
             "abs_error_adipose": abs(a_adip - t_adip),
-            "convention": "skin excluded; IDC pixels counted as their host compartment",
+            "fibroglandular_painted": self._fg_painted,
+            "convention": "skin excluded; IDC pixels counted as their host compartment; computed from the adipose/fibroglandular boundary (also when FG is not painted)",
         }
 
     def validate(self):
@@ -862,7 +1068,8 @@ class BreastMap(GridUnits):
             host[m] = ADIPOSE if t["host"] == "adipose" else FIBROGLANDULAR
         if (np.diff(host.astype(int), axis=1) < 0).any():
             errs.append("layer order Epidermis -> Dermis -> Adipose -> Fibroglandular violated")
-        for lab in (EPIDERMIS, DERMIS, ADIPOSE, FIBROGLANDULAR):
+        required = (EPIDERMIS, DERMIS, ADIPOSE) + ((FIBROGLANDULAR,) if self._fg_painted else ())
+        for lab in required:
             if not (host == lab).any(axis=1).all():
                 errs.append(f"{LABEL_NAMES[lab]} has zero thickness in some column")
 
@@ -888,6 +1095,10 @@ class BreastMap(GridUnits):
                 if host_mask is None or not (m <= host_mask).all():
                     errs.append(f"a tumor is not fully inside the {t['host']} mask")
                     continue
+                if t["host"] == "adipose" and self._fg_interface is not None:
+                    ti, tj = np.nonzero(m)
+                    if not (tj < self._fg_interface[ti]).all():
+                        errs.append("a tumor reaches or crosses the adipose/fibroglandular boundary")
                 inner = ndimage.binary_erosion(host_mask, structure=struct, border_value=0)
                 ring_ok = host_mask.copy()
                 ring_ok[0, :] = ring_ok[-1, :] = False
@@ -912,7 +1123,7 @@ class BreastMap(GridUnits):
 
         if self.scatterers is not None:
             n = self.scatterers["count"]
-            if not all(len(self.scatterers[k]) == n for k in ("x_m", "y_m", "amplitude", "host_label")):
+            if not all(len(self.scatterers[k]) == n for k in ("x_m", "y_m", "amplitude", "host_label", "tumor_index")):
                 errs.append("scatterer arrays have inconsistent lengths")
 
         if errs:
