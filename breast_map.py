@@ -89,16 +89,17 @@ class BreastMap(GridUnits):
         FIBROGLANDULAR: (1540.0, 1041.0),
         IDC: (1548.0, 945.0),  # Li et al. (2022) baseline density
     }
-    # Per-compartment 1-sigma uncertainty (c [m/s], rho [kg/m^3]); rho sigma None = fixed.
-    # Bulk tissue: Li et al. (2022) as tabulated in the spec (Sec. 3.1). Skin c sigma:
-    # 42 / 41 m/s from the cadaver study quoted in the companion research (Sec. 5.3);
-    # no skin-density sigma was found in any source, so skin density stays fixed.
+    # Per-compartment 1-sigma uncertainty (c [m/s], rho [kg/m^3]).
+    # Bulk tissue: Li et al. (2022) as tabulated in the spec (Sec. 3.1).
+    # The research document gives only approximate skin values, so a 2% modelling
+    # variance is applied to both skin c and rho. This is an explicit assumption,
+    # not a measured skin-property uncertainty.
     # The IDC density sigma (20) is used for both density sources (Pawlowska gives none).
     # One value per compartment per realization (spec Sec. 3.2), drawn from a normal
     # truncated at +/- PROPERTY_TRUNCATION_SIGMA; c and rho are drawn independently.
     PROPERTY_STD = {
-        EPIDERMIS: (42.0, None),
-        DERMIS: (41.0, None),
+        EPIDERMIS: (32.9, 23.0),
+        DERMIS: (31.9, 22.0),
         ADIPOSE: (20.9, 53.0),
         FIBROGLANDULAR: (15.0, 45.3),
         IDC: (10.3, 20.0),
@@ -252,7 +253,7 @@ class BreastMap(GridUnits):
         self.scatterers_enabled = True
         self.scatterer_frequency_hz = 5e6   # placeholder; documented in applySpeckle
         self.num_tumors = None              # None -> random in [0, max_num_tumors]
-        self.tumor_host = "adipose"
+        self.tumor_host = "fibroglandular"
         self.min_num_tumors = 1             # default random count is drawn in [min, max]
         self.tumor_esc_range = tuple(self.TUMOR_ESC_RANGE)
         self.tumor_porosity_range = tuple(self.TUMOR_POROSITY_RANGE)
@@ -284,7 +285,7 @@ class BreastMap(GridUnits):
         return self
 
     def setTumorHost(self, host):
-        """Compartment in which tumors are placed: 'adipose' (default) or 'fibroglandular'."""
+        """Compartment in which tumors are placed: 'fibroglandular' (default) or 'adipose'."""
         if host not in self.TUMOR_HOSTS:
             raise ValueError(f"tumor host must be one of {self.TUMOR_HOSTS}")
         self.tumor_host = host

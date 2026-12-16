@@ -34,7 +34,7 @@ The following structures and effects are outside the scope of this phantom and m
 - Fat lobules or subdivisions of the adipose compartment.
 - Lactiferous ducts, branching ducts, blood vessels, and terminal ductal lobular units (TDLUs).
 - Lobules or any internal anatomical subdivisions of fibroglandular tissue.
-- Internal macro-scale tissue texture or spatially varying background acoustic properties.
+- Internal macro-scale tissue texture or spatially varying background acoustic properties in the homogeneous baseline (an optional heterogeneous experimental mode is specified separately in Section 6.1).
 - Retromammary fat as a separate layer or compartment.
 - Retromammary fascia, pectoral muscles, ribs, intercostal muscles, pleura, lungs, and all other chest-wall or intrathoracic structures.
 - Gel standoff or an external coupling-medium region in the breast tissue map.
@@ -77,7 +77,7 @@ The layer order must remain valid at every lateral position:
 - No layer may have zero or negative thickness.
 - The tumor must remain entirely within the fibroglandular mask.
 
-Any geometric variation should be low-frequency and controlled by explicit parameters. It must not be implemented using a Gaussian random field applied to the acoustic property maps.
+In the homogeneous baseline, any geometric variation should be low-frequency and controlled by explicit parameters; it must not be implemented using a Gaussian random field applied to the acoustic property maps. An optional macro-scale heterogeneous mode is specified separately in Section 6.1 and must remain disabled for homogeneous-baseline experiments.
 
 ### 2.3 Skin thickness
 
@@ -138,62 +138,91 @@ Manufactured tissue-mimicking materials must not be substituted for native human
 
 ---
 
-## 4. IDC Tumor Modeling
+## 4. Early-Stage IDC Tumor Geometry and Modeling
 
-### 4.1 Pathology scope
+### 4.1 Pathology and stage scope
 
-IDC is the only lesion type included in this phantom. The model may contain zero, one, or multiple IDC inclusions.
+IDC is the only lesion type included in this phantom. The model may contain zero, one, or multiple IDC inclusions. DCIS, fibroadenoma, cysts, and other benign or malignant lesion classes remain excluded.
 
-DCIS, fibroadenoma, cysts, and other benign or malignant lesion classes are excluded.
-
-### 4.2 Tumor location
-
-Each tumor must be located entirely within the fibroglandular compartment. Tumor placement must not be forced onto the fat–glandular interface. The entire tumor mask must be contained by the fibroglandular mask.
-
-The tumor must also remain inside the modeled breast domain and must not intersect the epidermis, dermis, adipose compartment, or posterior domain boundary.
-
-The 8.6 ± 4.4 mm tumor-to-skin distance reported in the supplied research is cohort-specific and should not be treated as a universal tumor-depth distribution. If used in a sampling experiment, it must be labeled as a cohort-derived assumption and reconciled with the requirement that the entire lesion remain inside the fibroglandular region.
-
-### 4.3 Tumor size
-
-The source research reports different size distributions for screening and symptomatic cohorts. These should not be combined into one universal distribution.
-
-For a T1-focused model, the maximum invasive tumor dimension is 20 mm. T1 subcategories are:
+For a strictly T1-focused simulation, the maximum invasive tumor dimension is 20 mm. The T1 size categories are:
 
 - T1mi: no greater than 1 mm.
 - T1a: greater than 1 mm and no greater than 5 mm.
 - T1b: greater than 5 mm and no greater than 10 mm.
 - T1c: greater than 10 mm and no greater than 20 mm.
 
-These are staging size categories, not population prevalence weights. A tumor-size sampling distribution requires a separately justified cohort or study.
+These are staging categories, not population prevalence weights. A size distribution must be selected according to the intended cohort and stage definition.
 
-### 4.4 Tumor contour
+### 4.2 Tumor location and depth
 
-Tumor contours may be generated using a polar/Fourier radial model to represent shapes beyond simple ellipses. The contour may be smooth, lobulated, irregular, or spiculated.
+The supplied UST research reports that 95% of malignant masses (74/78) were located at or adjacent to the fat–glandular interface (FGI) [P]. This is a cohort observation about lesion localization; it is not evidence that every tumor must cross the interface.
 
-A general radial representation is:
+The same research reports a sonographic tumor-to-skin distance of \(8.6\pm4.4\) mm (\(n=130\)) and a tumor-to-nipple distance of \(41.1\pm30.0\) mm [P]. For a depth-sampling experiment, the tumor-to-skin distance may be modeled using a left-truncated normal distribution:
 
 \[
-r(\theta)=R_0\left[1+\sum_{k=2}^{K} a_k\cos(k\theta+\phi_k)\right]
-+\sum_{j=1}^{n_{\mathrm{sp}}}h_j
-\exp\left(-\frac{\Delta\theta_j^2}{2w_j^2}\right).
+d_{\mathrm{skin}}\sim\mathcal{N}(8.6\ \mathrm{mm},(4.4\ \mathrm{mm})^2),
 \]
 
-Here, \(R_0\) is a reference radius, \(a_k\) and \(\phi_k\) control low-order contour variation, and the final term optionally introduces localized spicules. Parameters must be constrained to prevent self-intersections and nonphysical negative radii.
+subject to the geometric constraints that the complete lesion remains at least 3 mm below the skin and above the posterior exclusion boundary \(z=D-t_{\mathrm{rm}}\). Here, \(t_{\mathrm{rm}}\) denotes the chosen posterior reserve, if one is defined by the experiment. Do not scale lesion depth proportionally with total breast depth \(D\); the supplied research attributes larger breast dimensions primarily to expansion of the deep posterior lesion-free region [A].
 
-The contour generator is a geometric model. Its parameters should not be presented as clinically validated unless calibrated against an identified dataset. Solidity targets reported in clinical ultrasound studies, such as Pan et al. (2024), may be used as calibration references, but they do not by themselves establish a unique mapping from generator parameters to tumor morphology.
+**Compatibility with this simplified phantom:** the baseline geometric rule in this document remains that every IDC mask is fully contained within the fibroglandular compartment. Therefore, the reported 95% FGI localization is retained as a clinical placement statistic, but it must not be implemented by allowing the tumor mask to enter adipose tissue. If a future version explicitly models interface-crossing lesions, that is a separate geometry change and must be documented as such. A tumor-center sampling rule and a complete-mask containment rule must not be conflated.
 
-### 4.5 Tumor acoustic assignment
+### 4.3 Tumor size distribution
 
-The tumor is assigned its own constant \(c\) and \(\rho\) values. These values replace the background fibroglandular values only inside the tumor mask.
+The supplied research distinguishes screening-detected and symptomatic malignant cohorts [P]/[A]:
 
-No peritumoral halo, desmoplastic region, collagen-rich rim, microcalcification, or surrounding transition compartment is generated.
+| Cohort | Reported diameter information | Interpretation |
+|---|---:|---|
+| Screening-detected malignant lesions | Mean approximately 13–16 mm; reported range 5–36 mm | Cohort-level distribution; includes lesions larger than T1 |
+| Symptomatic malignant lesions | \(31\pm16\) mm | Not representative of a T1-only cohort |
 
-### 4.6 Multiple tumors
+A truncated log-normal distribution is proposed for screening-detected malignant diameters, with its parameters fitted to the selected cohort data rather than guessed. The reported 5–36 mm range must not be silently converted into a T1 range.
 
-Multiple tumors may be generated if requested. Tumor masks must not overlap. Every tumor must independently satisfy the containment rule within the fibroglandular region.
+For **strict T1 simulations**, use the screening-derived distribution only after conditioning/truncating it to the interval \((0,20]\) mm and report the resulting distribution after truncation. Do not claim that its post-truncation mean remains 13–16 mm unless that is verified by recalculation. For simulations representing the broader screening-detected malignant cohort, the reported 5–36 mm range may be retained, but such a cohort is not T1-only. The symptomatic-cohort value should be used only when that cohort is intentionally modeled.
 
-The implementation should record the requested tumor count, successfully placed tumor count, and whether placement was fully successful. It must not silently report the requested count when fewer tumors were actually placed.
+The supplied research notes that 20.6% of IDCs in Gity et al. (2021) exceeded 20 mm. This supports avoiding a universal 20 mm cap for all IDC simulations, but it does not remove the 20 mm staging limit for a strictly T1 phantom [P].
+
+### 4.4 Non-elliptical contour generator
+
+Generate lesion contours in polar coordinates before applying depth-to-lateral anisotropy scaling \(\eta\) and random orientation \(\psi\). The supplied Generator A formulation is:
+
+\[
+r(\theta)=R_0\left[1+\sum_{k=2}^{K}\alpha k^{-p}u_k\cos(k\theta+\phi_k)\right]
++R_0\sum_{j=1}^{n_{\mathrm{sp}}}h_j
+\exp\left(-\frac{\Delta\theta_j^2}{2w^2}\right).
+\]
+
+where:
+
+- \(u_k\sim U(0.5,1)\),
+- \(\phi_k\sim U(0,2\pi)\),
+- \(h_j=h\,U(0.5,1)\),
+- spicule angles \(\theta_j\sim U(0,2\pi)\),
+- \(\Delta\theta_j\) is the wrapped angular distance from \(\theta\) to \(\theta_j\),
+- \(R_0\) is the reference radius.
+
+The contour must satisfy \(r(\theta)\geq0.2R_0\) and must be checked for self-intersection after rasterization. Apply \(\eta\) and \(\psi\) as geometric transformations after generating the polar contour. Generator A is the selected approach for this simplified model.
+
+The supplied Generator B, a stiffness-biased growth process seeded at a TDLU and shaped around Cooper's septa, is **excluded** because TDLUs and Cooper's ligaments are not represented in this phantom.
+
+### 4.5 Morphology calibration targets
+
+The supplied research proposes solidity \(A/A_{\mathrm{convex}}\), rather than perimeter-sensitive convexity, as the calibration metric [C]. Its reported clinical benchmarks are:
+
+| Morphology class | Supplied generator settings | Reported/target solidity |
+|---|---|---:|
+| Irregular carcinoma, no spicules | \(\alpha\in[0.25,0.35]\), \(p=1.0\), \(K=10\) | 0.928–0.961 |
+| Spiculated IDC | \(\alpha=0.10\), \(K=10\), \(n_{\mathrm{sp}}=8\), \(h=0.35\), \(w=0.12\) | \(0.884\pm0.027\) |
+
+The supplied research also lists smooth/oval cyst and lobulated fibroadenoma calibration settings. Those classes are not reproduced here because cysts and fibroadenomas are outside the pathology scope of this phantom. The values above are calibration targets, not guaranteed outputs of a particular rasterizer; validate them using the actual pixel grid and contour implementation. The original clinical datasets and parameter definitions should be checked before treating these values as validated population targets.
+
+### 4.6 Tumor acoustic assignment
+
+The tumor is assigned its own constant \(c\) and \(\rho\) values. These replace the background fibroglandular values only inside the tumor mask. No peritumoral halo, desmoplastic region, collagen-rich rim, microcalcification, or surrounding transition compartment is generated.
+
+### 4.7 Multiple tumors and placement reporting
+
+Multiple tumors may be generated if requested. Tumor masks must not overlap. Every tumor must satisfy the selected containment rule within the fibroglandular region and remain inside the modeled breast domain. The implementation should record the requested count, successfully placed count, placement attempts, and whether placement was fully successful. It must not silently report the requested count when fewer tumors were actually placed.
 
 ---
 
@@ -228,44 +257,88 @@ The in-vivo bulk sound-speed values reported by Bezek et al. (2025) may be used 
 
 ---
 
-## 6. Micro-Scale Scatterers for Pulse-Echo Speckle
+## 6. Tissue Heterogeneity, Micro-Scale Scatterers, and Ultrasound Noise
 
-### 6.1 Retained scatterer representation
+This section distinguishes two different spatial scales and a separate signal-noise stage:
 
-Sub-wavelength point scatterers may be retained as a separate representation for future pulse-echo signal synthesis. The supplied reference gives an approximate density of:
+1. **Macro-scale parenchymal heterogeneity:** spatially correlated variations in the tissue-property maps.
+2. **Micro-scale pulse-echo scatterers:** sub-wavelength point scatterers used to synthesize speckle in RF/ultrasound signals.
+3. **Electronic/additive signal noise:** noise added to simulated RF data or images, not to the phantom tissue maps.
 
-\[
-n_s \approx \frac{2}{\lambda^2},
-\]
+### 6.1 Macro-scale parenchymal heterogeneity (optional mode)
 
-where \(\lambda\) is the wavelength under the selected acoustic frequency and background sound speed.
-
-This is an approximate modeling rule, not a universal biological scatterer density. The implementation must document the frequency, wavelength convention, units, and interpretation used to convert this expression into a discrete scatterer count.
-
-### 6.2 Separation from tissue-property maps
-
-Scatterers must be stored separately from the base tissue maps. They must not modify:
-
-- `sos_map`
-- `rho_map`
-- `label_map`
-
-If scatterer amplitudes or density perturbations are used by a later signal simulator, those perturbations belong to the signal-generation representation, not to the homogeneous background material maps.
-
-Scatterer generation should be reproducible from the phantom random seed or from a separately documented seed.
-
-### 6.3 No macro-scale random texture
-
-The following formulation from the source research is deliberately excluded:
+The supplied research proposes independent zero-mean Gaussian random fields \(\delta c(x)\) and \(\delta\rho(x)\) over the adipose and fibroglandular masks [P]. Their isotropic Gaussian covariance kernel is:
 
 \[
 C(r)=\sigma^2\exp\left(-\frac{r^2}{2\ell^2}\right),
 \qquad \ell=0.21\ \mathrm{mm}.
 \]
 
-No correlated Gaussian random fields are to be added to sound speed or density. The reported standard deviations and correlation length from Li et al. (2022) are therefore not used to perturb the homogeneous adipose or fibroglandular maps.
+The supplied standard deviations are:
 
-Micro-scale scatterers and macro-scale tissue heterogeneity are distinct modeling concepts. Only the former is retained.
+| Tissue | \(\sigma_c\) (m/s) | \(\sigma_\rho\) (kg/m³) | Constraint in supplied formulation |
+|---|---:|---:|---|
+| Adipose | 28.8 | 18.22 | Truncate each field at \(\pm0.9\sigma\) |
+| Fibroglandular | 30.4 | 20.82 | Clamp resulting properties to the source Table 2 minimum–maximum bounds |
+
+The fields are independent of one another and are applied only inside their corresponding tissue masks. The perturbed maps would be formed as \(c(x)=c_0+\delta c(x)\) and \(\rho(x)=\rho_0+\delta\rho(x)\), subject to the stated clipping rules. The exact numerical minimum–maximum bounds for fibroglandular properties must be taken from the cited source table; they must not be invented from the mean and standard deviation.
+
+The apparent spatial scale depends on grid spacing. At \(dx=0.20\) mm, \(\ell\approx1\) pixel; at \(dx=0.05\) mm, \(\ell\approx4.2\) pixels. Thus, the same physical correlation length appears nearly pixel-scale at the coarser grid and more spatially resolved at the finer grid.
+
+**Compatibility warning:** enabling these Gaussian random fields makes adipose and fibroglandular acoustic-property maps spatially heterogeneous. This is incompatible with the strict homogeneous-compartment baseline defined in Sections 1–3. Therefore, macro-scale heterogeneity must be an explicit optional experimental mode, disabled in the homogeneous baseline. Do not describe a realization with these fields enabled as strictly homogeneous.
+
+### 6.2 Micro-scale pulse-echo scatterers
+
+For full-wave pulse-echo simulations, the supplied research proposes populating solid tissue compartments with sub-wavelength point scatterers at approximate spatial density:
+
+\[
+n_s\approx\frac{2}{\lambda^2},
+\qquad \lambda=\frac{c}{f},
+\]
+
+where \(c\) is the local background sound speed, \(f\) is the selected center frequency, and \(\lambda\) is the corresponding wavelength. For a grid cell with area \(A_p=dx\,dy\), a Poisson count can be used:
+
+\[
+N_p\sim\operatorname{Poisson}(n_s A_p).
+\]
+
+The scatterer locations are sampled within their host cells. The supplied formulation assigns a random scatterer amplitude and a \(\pm3\%\) random perturbation in scatterer mass density:
+
+\[
+\rho_s=\rho_{\mathrm{host}}(1+\epsilon),
+\qquad \epsilon\sim U(-0.03,0.03).
+\]
+
+The perturbation belongs to the scatterer representation used by the wave/signal simulator. It must not overwrite the homogeneous host-tissue density map. Store at least the scatterer coordinates, amplitude, density perturbation (or scatterer density), host label, and frequency/wavelength convention separately from the base tissue maps.
+
+The supplied research excludes scatterers from simple cyst interiors to preserve anechoic cyst appearance. Cysts are not part of the current phantom, so this exclusion rule is not otherwise active. Scatterers may be generated in the represented solid tissue compartments, including the IDC inclusion, if that is the intended signal-scattering assumption.
+
+The density rule \(2/\lambda^2\) is an approximate modeling prescription, not a universal biological scatterer density. The implementation must document its units, frequency, wavelength convention, and whether the density is interpreted per unit area in the 2D model.
+
+### 6.3 Separation of scatterers from acoustic maps
+
+Micro-scale scatterers must be stored separately. Their generation must not modify:
+
+- `sos_map`
+- `rho_map`
+- `label_map`
+
+This separation preserves the base tissue segmentation and material properties while allowing the later pulse-echo solver to use discrete scatterers. Repeated builds with the same seed should reproduce the same scatterer realization.
+
+### 6.4 Additive electronic noise
+
+Additive Gaussian noise or other receiver/electronic noise is not part of phantom geometry or tissue-property generation. If required, add it as a separate stage after RF signal synthesis (or at a clearly specified acquisition stage). Its amplitude/SNR, distribution, and insertion point must be explicit. It must never modify the tissue geometry, segmentation, base sound-speed map, or base density map.
+
+### 6.5 Modeling-mode summary
+
+| Mode | Changes `sos_map` / `rho_map`? | Creates discrete scatterers? | Intended use |
+|---|---|---|---|
+| Homogeneous baseline | No spatial variation within each tissue | Optional | Baseline phantom and controlled comparisons |
+| Macro-scale heterogeneity | Yes, via correlated \(\delta c\) and \(\delta\rho\) fields | Optional | Texture/heterogeneity sensitivity experiments |
+| Micro-scale speckle | No | Yes | Full-wave pulse-echo speckle synthesis |
+| Additive signal noise | No | No | Receiver/acquisition noise after signal synthesis |
+
+Macro-scale random fields and micro-scale point scatterers are not interchangeable. The former perturb spatial material-property maps; the latter provide discrete scattering sources for pulse-echo simulation.
 
 ---
 
@@ -298,8 +371,10 @@ Before passing the phantom to a wave-propagation solver, verify:
 9. Tumors do not overlap.
 10. Tumor masks do not intersect the skin layers, adipose region, or posterior boundary.
 11. The requested and achieved BI-RADS adipose area fractions are reported.
-12. Scatterers, if generated, are stored separately and do not change the acoustic or segmentation maps.
-13. Repeating a build with the same seed produces identical geometry, maps, tumor masks, and scatterer realization.
+12. Micro-scale scatterers, if generated, are stored separately and do not change the base acoustic or segmentation maps.
+13. Macro-scale Gaussian fields, if enabled, are applied only in the explicitly selected heterogeneous mode and obey the stated clipping/bounds.
+14. Additive signal noise, if used, is applied after signal synthesis and never modifies phantom maps.
+15. Repeating a build with the same seed produces identical geometry, maps, tumor masks, macro fields (if enabled), and scatterer realization.
 
 ### 7.3 Noise
 
@@ -316,9 +391,12 @@ The final phantom is a 2D, breast-only, homogeneous layered acoustic model with:
 - One homogeneous fibroglandular compartment.
 - Optional IDC tumor inclusion(s), with explicit and potentially irregular contours.
 - BI-RADS A–D composition control through adipose/fibroglandular area fractions.
-- Optional micro-scale scatterers stored independently for pulse-echo speckle synthesis.
+- Early-stage IDC geometry using cohort-aware size/depth sampling and non-elliptical polar/Fourier contours.
+- Optional micro-scale point scatterers stored independently for pulse-echo speckle synthesis.
+- Optional macro-scale Gaussian-field heterogeneity as a separate, non-homogeneous experimental mode.
+- Optional additive receiver noise applied only to synthesized signals.
 - A maximum modeled depth of 60 mm.
-- No macro-scale Gaussian random-field heterogeneity.
+- No macro-scale Gaussian random-field heterogeneity in the homogeneous baseline; this is available only as a separate optional experimental mode.
 - No internal anatomical fibers, strands, ducts, vessels, lobules, or other substructures.
 - No separate retromammary fat compartment and no chest-wall or thoracic structures.
 
