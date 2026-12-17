@@ -43,9 +43,9 @@ class BreastMap(GridUnits):
         m, h = mean_half
         return np.random.uniform(m - h, m + h)
     
-    def addHomogeneous(self ,sos_val =1540 , rho_val = 1000):
-        self.sos_map = np.full((self.Nx, self.Ny), sos_val)
-        self.rho_map = np.full((self.Nx, self.Ny), rho_val)
+    def addHomogeneous(self, sos_val=1540.0, rho_val=1000.0):
+        self.sos_map = np.full((self.Nx, self.Ny), sos_val, dtype=np.float64)
+        self.rho_map = np.full((self.Nx, self.Ny), rho_val, dtype=np.float64)
         return self
     
     def addSpeckle(self, speckle_std=0.05, mask=None):
