@@ -52,7 +52,7 @@ def um_to_grid(length_um: float) -> int:
     """Convert a length in micrometres to a whole number of grid points."""
     return round(length_um * 1e-6 / dx)
 
-N_ELEMENTS = 32
+N_ELEMENTS = 64
 ELEMENT_LENGTH = um_to_grid(300)     # 30 grid points  (300 um)
 ELEMENT_PITCH_GAP = um_to_grid(20)   # 2 grid points   (20 um kerf between elements)
 
