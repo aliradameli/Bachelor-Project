@@ -42,7 +42,25 @@ class BreastMap(GridUnits):
     def _uniform(mean_half):
         m, h = mean_half
         return np.random.uniform(m - h, m + h)
+    
+    def addHomogeneous(self ,sos_val =1540 , rho_val = 1000):
+        self.sos_map = np.full((self.Nx, self.Ny), sos_val)
+        self.rho_map = np.full((self.Nx, self.Ny), rho_val)
+        return self
+    
+    def addSpeckle(self, speckle_std=0.05, mask=None):
+            """Applies multiplicative speckle to sos_map and rho_map."""
+            region = np.ones((self.Nx, self.Ny), dtype=bool) if mask is None else np.asarray(mask, dtype=bool)
+            if not np.any(region):
+                return self
 
+            s_sos = np.clip(np.random.normal(1.0, speckle_std, region.sum()), 0.5, 1.5)
+            s_rho = np.clip(np.random.normal(1.0, speckle_std, region.sum()), 0.5, 1.5)
+
+            self.sos_map[region] *= s_sos
+            self.rho_map[region] *= s_rho
+            return self
+    
     def addEpidermis(self, var=2.5):
         """
         Epidermis, first layer at the skin surface (no coupling gel, per research).
