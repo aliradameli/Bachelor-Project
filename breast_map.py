@@ -105,8 +105,9 @@ class BreastMap(GridUnits):
 
     def addSubstance(self, var=2.5):
         """
-        Fills the upper substance region (after skin) with adipose tissue according
-        to the BI-RADS adipose area fraction and sets `self.fgt_start`.
+        Initially fills the substance region (after skin) down to `self.Ny` with
+        adipose tissue, sets `self.fgt_start` to the BI-RADS boundary so
+        `addFibroglandular` later reclaims the lower region.
         """
         adi_sos = self._uniform(self.ADI_SOS)   # 1440.2 +/- 20.9 m/s
         adi_rho = self._uniform(self.ADI_RHO)   # 911 +/- 53 kg/m^3
@@ -114,12 +115,11 @@ class BreastMap(GridUnits):
         start = self.total_skin_thickness
         remaining_depth = max(0, self.Ny - start)
         adi_depth = int(round(self.BIRADS_ADIPOSE[self.birads] * remaining_depth))
-        end = start + adi_depth
+        self.fgt_start = start + adi_depth
 
-        self.fgt_start = end
-        if adi_depth > 0:
-            self.sos_map[:, start:end] = np.random.normal(adi_sos, var, (self.Nx, adi_depth))
-            self.rho_map[:, start:end] = np.random.normal(adi_rho, var, (self.Nx, adi_depth))
+        if remaining_depth > 0:
+            self.sos_map[:, start:] = np.random.normal(adi_sos, var, (self.Nx, remaining_depth))
+            self.rho_map[:, start:] = np.random.normal(adi_rho, var, (self.Nx, remaining_depth))
         return self
 
     def addFibroglandular(self, var=2.5):

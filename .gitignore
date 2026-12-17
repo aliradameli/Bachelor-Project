@@ -1,5 +1,7 @@
 ac/
 den_data/
 sos_data/
+input_rf_data/
+output_rf_data/
 __pycache__/
 .vscode/
