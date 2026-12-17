@@ -127,7 +127,10 @@ for CASE_ID in range(1000):
 
 
     medium = kWaveMedium(sound_speed=sos_map, density=rho_map)
-
+    sensor = kSensor(mask=sensor_mask, record=["p"])
+    source = kSource()
+    source.p_mask = source_mask.astype(float)
+    source.p = np.tile(source_signal, (int(source_mask.sum()), 1))   # (n_source_points, Nt)
 
     sim_options = SimulationOptions(pml_inside=False, save_to_disk=True)
     exec_options = SimulationExecutionOptions(is_gpu_simulation=True, backend="CUDA")
