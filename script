@@ -1,0 +1,16 @@
+Get-ChildItem -Filter "rf_data_homo_rand_*.npy" | ForEach-Object {
+    if ($_.Name -match '^rf_data_homo_rand_(\d+)\.npy$') {
+        $newNum = [int]$matches[1] + 2
+        "{0}  -->  rf_data_homo_rand_{1}.npy" -f $_.Name, $newNum
+    }
+}
+
+
+Get-ChildItem -Filter "rf_data_homo_rand_*.npy" |
+    Sort-Object { [int]([regex]::Match($_.Name, '(\d+)\.npy$').Groups[1].Value) } -Descending |
+    ForEach-Object {
+        if ($_.Name -match '^rf_data_homo_rand_(\d+)\.npy$') {
+            $newName = "rf_data_homo_rand_{0}.npy" -f ([int]$matches[1] + 2)
+            Rename-Item -LiteralPath $_.FullName -NewName $newName
+        }
+    }
