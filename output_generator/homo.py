@@ -107,7 +107,7 @@ CASE_ID = 0                          # also used in every output file name
 
 
 
-breast = BreastMap(Nx, Ny, dx, dy, rndseed=BASE_SEED + CASE_ID +2)
+breast = BreastMap(Nx, Ny, dx, dy, rndseed=BASE_SEED + CASE_ID)
 breast.addHomogeneous()
 
 
