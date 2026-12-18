@@ -106,7 +106,7 @@ assert N_SENSOR_POINTS == N_ELEMENTS * ELEMENT_LENGTH
 N_SENSOR_POINTS
 
 CASE_ID = 0                          # also used in every output file name
-
+BASE_SEED = 10000
 
 for CASE_ID in range(1000):
 

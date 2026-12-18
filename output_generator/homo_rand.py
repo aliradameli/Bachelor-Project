@@ -107,7 +107,7 @@ N_SENSOR_POINTS
 CASE_ID = 0                          # also used in every output file name
 
 
-for CASE_ID in range(896,1001):
+for CASE_ID in range(1001):
 
     breast = BreastMap(Nx, Ny, dx, dy, rndseed=BASE_SEED + CASE_ID)
     breast.addHomogeneous().addSpeckle()

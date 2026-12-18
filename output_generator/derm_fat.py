@@ -106,7 +106,7 @@ assert N_SENSOR_POINTS == N_ELEMENTS * ELEMENT_LENGTH
 N_SENSOR_POINTS
 
 CASE_ID = 0                          # also used in every output file name
-BASE_SEED = 1000
+BASE_SEED = 5000 
 
 for CASE_ID in range(1001):
 
@@ -145,4 +145,4 @@ for CASE_ID in range(1001):
 
 
     rf_data = points_to_elements(sensor_data["p"], N_SENSOR_POINTS, ELEMENT_LENGTH)
-    np.save(RF_DIR / DERMFAT_DIR /f"rf_data_homo+rand_{CASE_ID}.npy", rf_data)
+    np.save(RF_DIR / DERMFAT_DIR /f"rf_data_derm_fat_{CASE_ID}.npy", rf_data)
