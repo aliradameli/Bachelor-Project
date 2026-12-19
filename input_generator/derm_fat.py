@@ -4,6 +4,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
+
 import numpy as np
 import matplotlib.pyplot as plt
 from mpl_toolkits.axes_grid1 import make_axes_locatable
@@ -18,7 +19,7 @@ from kwave.options.simulation_execution_options import SimulationExecutionOption
 
 from breast_map import BreastMap
 from beacon_map import BeaconMap
-
+from clean_up import delete_h5_files
 plt.style.use("default")
 BASE_SEED = 0
 
@@ -144,3 +145,4 @@ for CASE_ID in range(1000):
 
     rf_data = points_to_elements(sensor_data["p"], N_SENSOR_POINTS, ELEMENT_LENGTH)
     np.save(RF_DIR / DERMFAT_DIR /f"rf_data_derm_fat_{CASE_ID}.npy", rf_data)
+    delete_h5_files()

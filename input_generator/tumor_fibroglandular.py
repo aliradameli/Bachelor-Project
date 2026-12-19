@@ -19,6 +19,8 @@ from kwave.options.simulation_execution_options import SimulationExecutionOption
 from breast_map import BreastMap
 from beacon_map import BeaconMap
 
+from clean_up import delete_h5_files
+
 plt.style.use("default")
 BASE_SEED = 0
 
@@ -145,3 +147,4 @@ for CASE_ID in range(1000):
 
     rf_data = points_to_elements(sensor_data["p"], N_SENSOR_POINTS, ELEMENT_LENGTH)
     np.save(RF_DIR / TUMOR_FIB_DIR / f"rf_data_homo+rand_{CASE_ID}.npy", rf_data)
+    delete_h5_files()

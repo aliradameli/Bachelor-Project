@@ -5,3 +5,4 @@ input_rf_data/
 output_rf_data/
 __pycache__/
 .vscode/
+testrfdata/

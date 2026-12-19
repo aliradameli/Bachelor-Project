@@ -16,6 +16,8 @@ from kwave.kspaceFirstOrder2D import kspaceFirstOrder2D
 from kwave.options.simulation_options import SimulationOptions
 from kwave.options.simulation_execution_options import SimulationExecutionOptions
 
+from clean_up import delete_h5_files
+
 from breast_map import BreastMap
 from beacon_map import BeaconMap
 
@@ -139,3 +141,4 @@ sensor_data = kspaceFirstOrder2D(grid, source, sensor, medium,
 
 rf_data = points_to_elements(sensor_data["p"], N_SENSOR_POINTS, ELEMENT_LENGTH)
 np.save(RF_DIR / f"rf_data_homo.npy", rf_data)
+delete_h5_files()
