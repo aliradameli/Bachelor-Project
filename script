@@ -14,3 +14,7 @@ Get-ChildItem -Filter "rf_data_homo_rand_*.npy" |
             Rename-Item -LiteralPath $_.FullName -NewName $newName
         }
     }
+
+
+
+C:\Users\alira\AppData\Local\Temp
