@@ -72,7 +72,7 @@ NUM_CYCLES = 1
 # --- Output folders -----------------------------------------------------------
 SOS_DIR, DEN_DIR = Path("sos_data"), Path("den_data")
 RF_DIR, IMG_DIR = Path("output_rf_data"), Path("img")
-TUMOR_FIB_DIR = Path("tumor_fib")
+TUMOR_FIB_DIR = Path("tumor_fibroglandular")
 
 for d in (SOS_DIR, DEN_DIR, RF_DIR, IMG_DIR):
     d.mkdir(exist_ok=True)
@@ -147,5 +147,5 @@ for CASE_ID in range(1000):
 
 
     rf_data = points_to_elements(sensor_data["p"], N_SENSOR_POINTS, ELEMENT_LENGTH)
-    np.save(RF_DIR / TUMOR_FIB_DIR / f"rf_data_homo+rand_{CASE_ID}.npy", rf_data)
+    np.save(RF_DIR / TUMOR_FIB_DIR / f"rf_data_tumor_fibroglandular_{CASE_ID}.npy", rf_data)
     delete_h5_files()
